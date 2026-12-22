@@ -152,12 +152,12 @@ class SchluterThermostat(SchluterEntity, ClimateEntity):
         return self._name
 
     @property
-    def temperature_unit(self):
+    def native_temperature_unit(self):
         """Schluter API always uses celsius."""
         return UnitOfTemperature.CELSIUS
 
     @property
-    def current_temperature(self):
+    def native_current_temperature(self):
         """Return the current temperature."""
         return self._thermostat.temperature
 
@@ -169,7 +169,7 @@ class SchluterThermostat(SchluterEntity, ClimateEntity):
         return HVACAction.IDLE
 
     @property
-    def target_temperature(self):
+    def native_target_temperature(self):
         """Return the temperature the thermostat is aiming for.
 
         The cloud's set point lags behind a mode change, so in a hold we read
