@@ -9,12 +9,14 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import UnitOfTemperature, UnitOfEnergy, UnitOfPower
+from homeassistant.core import callback
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from . import SchluterData
 from .const import DOMAIN, MODE_TEMPORARY_HOLD, ZERO_WATTS
 from .entity import SchluterEntity
-from .helpers import parse_comfort_end
+from .helpers import accumulate_energy, parse_comfort_end
 
 
 async def async_setup_entry(hass, config_entry, async_add_entities):
@@ -161,8 +163,12 @@ class SchluterPowerSensor(SchluterEntity, SensorEntity):
         return ZERO_WATTS
 
 
-class SchluterEnergySensor(SchluterEntity, SensorEntity):
-    """Representation of a PowerSensor."""
+class SchluterEnergySensor(SchluterEntity, RestoreEntity, SensorEntity):
+    """Energy used by the thermostat, in kWh, counted up from measured power.
+
+    The total is kept across restarts. Time while Home Assistant or the cloud
+    connection is down is not counted.
+    """
 
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
     _attr_device_class = SensorDeviceClass.ENERGY
@@ -172,23 +178,36 @@ class SchluterEnergySensor(SchluterEntity, SensorEntity):
         self,
         coordinator: DataUpdateCoordinator[dict[str, dict[str, Thermostat]]],
         thermostat_id: str,
-        values=60,
     ) -> None:
         """Initialize the sensor."""
         super().__init__(coordinator, thermostat_id)
         self._attr_name = coordinator.data[thermostat_id].name + " Energy"
         self._thermostat_id = thermostat_id
+        # Same ID as before, so existing installs keep the entity.
         self._attr_unique_id = (
             f"{coordinator.data[thermostat_id].name}-{self._attr_device_class}"
         )
-        self._wattage_list = []
-        self._values = values
+        self._total_kwh = 0.0
+        self._last_time: datetime | None = None
+        self._last_watts = 0.0
 
-    def add(self, watt):
-        """Queue a number wattage for kwh calculation."""
-        self._wattage_list.insert(0, watt)
-        if len(self._wattage_list) == self._values:
-            self._wattage_list.pop()
+    async def async_added_to_hass(self) -> None:
+        """Restore the running total."""
+        await super().async_added_to_hass()
+        if (last_state := await self.async_get_last_state()) is not None:
+            try:
+                self._total_kwh = float(last_state.state)
+            except ValueError:
+                self._total_kwh = 0.0
+        self._remember_reading()
+
+    def _watts_now(self) -> float:
+        thermostat = self.coordinator.data[self._thermostat_id]
+        return thermostat.load_measured_watt if thermostat.is_heating else ZERO_WATTS
+
+    def _remember_reading(self) -> None:
+        self._last_time = datetime.now(timezone.utc)
+        self._last_watts = self._watts_now()
 
     @property
     def device_info(self):
@@ -199,10 +218,19 @@ class SchluterEnergySensor(SchluterEntity, SensorEntity):
 
     @property
     def native_value(self) -> float:
-        """Return the state of the sensor."""
-        if self.coordinator.data[self._thermostat_id].is_heating:
-            self.add(self.coordinator.data[self._thermostat_id].load_measured_watt)
-        return round((sum(self._wattage_list) / self._values) / 1000, 2)
+        """Return the total energy used, in kWh."""
+        return round(self._total_kwh, 3)
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Add the energy used since the last reading."""
+        now = datetime.now(timezone.utc)
+        self._total_kwh = accumulate_energy(
+            self._total_kwh, self._last_time, self._last_watts, now
+        )
+        self._last_time = now
+        self._last_watts = self._watts_now()
+        self.async_write_ha_state()
 
 
 class SchluterEnergyPriceSensor(SchluterEntity, SensorEntity):
