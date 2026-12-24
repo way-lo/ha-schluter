@@ -53,28 +53,3 @@ def next_schedule_event(schedules, now: datetime) -> datetime | None:
             if start > now:
                 return start
     return None
-
-
-# Longest gap between two readings that is counted as continuous heating. A
-# longer gap means Home Assistant or the cloud connection was down, so the
-# power during it is unknown and is not guessed.
-MAX_ENERGY_GAP = timedelta(minutes=10)
-
-
-def accumulate_energy(
-    total_kwh: float,
-    last_time: datetime | None,
-    last_watts: float,
-    now: datetime,
-) -> float:
-    """Add the energy used since the previous reading to a running total.
-
-    The power seen at the previous reading is assumed to have lasted until
-    now, because a change is only noticed when the next reading arrives.
-    """
-    if last_time is None:
-        return total_kwh
-    elapsed = now - last_time
-    if elapsed <= timedelta(0) or elapsed > MAX_ENERGY_GAP:
-        return total_kwh
-    return total_kwh + last_watts * (elapsed.total_seconds() / 3600) / 1000

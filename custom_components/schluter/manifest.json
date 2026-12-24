@@ -12,9 +12,9 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/way-lo/ha-schluter/issues",
   "requirements": [
-    "aioschluter==0.1.9"
+    "aioschluter==0.2.0"
   ],
   "ssdp": [],
-  "version": "0.3.1",
+  "version": "0.3.4",
   "zeroconf": []
 }

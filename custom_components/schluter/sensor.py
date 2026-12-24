@@ -9,14 +9,15 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import UnitOfTemperature, UnitOfEnergy, UnitOfPower
-from homeassistant.core import callback
-from homeassistant.helpers.restore_state import RestoreEntity
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import (
+    CoordinatorEntity,
+    DataUpdateCoordinator,
+)
 
 from . import SchluterData
 from .const import DOMAIN, MODE_TEMPORARY_HOLD, ZERO_WATTS
 from .entity import SchluterEntity
-from .helpers import accumulate_energy, parse_comfort_end
+from .helpers import parse_comfort_end
 
 
 async def async_setup_entry(hass, config_entry, async_add_entities):
@@ -53,11 +54,15 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         for thermostat_id in data.coordinator.data
     )
 
-    # Add the virtual/calculated KwH Sensor
-    async_add_entities(
-        SchluterEnergySensor(data.coordinator, thermostat_id)
-        for thermostat_id in data.coordinator.data
-    )
+    # Add the energy sensors (kWh recorded by the Schluter cloud)
+    if data.energy_coordinator is not None:
+        async_add_entities(
+            SchluterEnergyUsedSensor(
+                data.coordinator, data.energy_coordinator, thermostat_id, period
+            )
+            for thermostat_id in data.coordinator.data
+            for period in ENERGY_PERIODS
+        )
 
 
 class SchluterTargetTemperatureSensor(
@@ -163,51 +168,43 @@ class SchluterPowerSensor(SchluterEntity, SensorEntity):
         return ZERO_WATTS
 
 
-class SchluterEnergySensor(SchluterEntity, RestoreEntity, SensorEntity):
-    """Energy used by the thermostat, in kWh, counted up from measured power.
+# (period, name suffix, unique-id suffix, state class)
+# "Today" starts again every day, which Home Assistant statistics treat as a
+# normal reset. The 7 and 30 day figures are rolling windows that can go down,
+# so they get no state class and stay out of long-term statistics.
+ENERGY_PERIODS = {
+    "today": ("Energy Used Today", "energy", SensorStateClass.TOTAL_INCREASING),
+    "last_7_days": ("Energy Used Last 7 Days", "energy-last-7-days", None),
+    "last_30_days": ("Energy Used Last 30 Days", "energy-last-30-days", None),
+}
 
-    The total is kept across restarts. Time while Home Assistant or the cloud
-    connection is down is not counted.
-    """
+
+class SchluterEnergyUsedSensor(CoordinatorEntity, SensorEntity):
+    """kWh used over a period, as recorded by the Schluter cloud."""
 
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
     _attr_device_class = SensorDeviceClass.ENERGY
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_suggested_display_precision = 2
 
     def __init__(
         self,
-        coordinator: DataUpdateCoordinator[dict[str, dict[str, Thermostat]]],
+        thermostat_coordinator: DataUpdateCoordinator,
+        energy_coordinator: DataUpdateCoordinator,
         thermostat_id: str,
+        period: str,
     ) -> None:
         """Initialize the sensor."""
-        super().__init__(coordinator, thermostat_id)
-        self._attr_name = coordinator.data[thermostat_id].name + " Energy"
+        super().__init__(energy_coordinator)
+        self._thermostat_coordinator = thermostat_coordinator
         self._thermostat_id = thermostat_id
-        # Same ID as before, so existing installs keep the entity.
-        self._attr_unique_id = (
-            f"{coordinator.data[thermostat_id].name}-{self._attr_device_class}"
-        )
-        self._total_kwh = 0.0
-        self._last_time: datetime | None = None
-        self._last_watts = 0.0
-
-    async def async_added_to_hass(self) -> None:
-        """Restore the running total."""
-        await super().async_added_to_hass()
-        if (last_state := await self.async_get_last_state()) is not None:
-            try:
-                self._total_kwh = float(last_state.state)
-            except ValueError:
-                self._total_kwh = 0.0
-        self._remember_reading()
-
-    def _watts_now(self) -> float:
-        thermostat = self.coordinator.data[self._thermostat_id]
-        return thermostat.load_measured_watt if thermostat.is_heating else ZERO_WATTS
-
-    def _remember_reading(self) -> None:
-        self._last_time = datetime.now(timezone.utc)
-        self._last_watts = self._watts_now()
+        self._period = period
+        suffix, unique_suffix, state_class = ENERGY_PERIODS[period]
+        name = thermostat_coordinator.data[thermostat_id].name
+        self._attr_name = f"{name} {suffix}"
+        # "today" keeps the ID of the old Energy sensor, so it stays the same
+        # entity (and the Energy dashboard keeps its history).
+        self._attr_unique_id = f"{name}-{unique_suffix}"
+        self._attr_state_class = state_class
 
     @property
     def device_info(self):
@@ -217,20 +214,25 @@ class SchluterEnergySensor(SchluterEntity, RestoreEntity, SensorEntity):
         }
 
     @property
-    def native_value(self) -> float:
-        """Return the total energy used, in kWh."""
-        return round(self._total_kwh, 3)
+    def _totals(self):
+        return (self.coordinator.data or {}).get(self._thermostat_id)
 
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Add the energy used since the last reading."""
-        now = datetime.now(timezone.utc)
-        self._total_kwh = accumulate_energy(
-            self._total_kwh, self._last_time, self._last_watts, now
+    @property
+    def available(self) -> bool:
+        """Available when the cloud returned usage and the device is online."""
+        thermostat = (self._thermostat_coordinator.data or {}).get(self._thermostat_id)
+        return (
+            self.coordinator.last_update_success
+            and self._totals is not None
+            and thermostat is not None
+            and getattr(thermostat, "is_online", True)
         )
-        self._last_time = now
-        self._last_watts = self._watts_now()
-        self.async_write_ha_state()
+
+    @property
+    def native_value(self) -> float | None:
+        """Return kWh for this period."""
+        totals = self._totals
+        return None if totals is None else getattr(totals, self._period)
 
 
 class SchluterEnergyPriceSensor(SchluterEntity, SensorEntity):
